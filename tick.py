@@ -48,8 +48,9 @@ if last >= due[-1]:
     print(f"Слот {due[-1]:%H:%M} уже отработан ({last.astimezone(MSK):%H:%M}) — ждём следующий")
     raise SystemExit
 
-busy = gh("run", "list", "-R", REPO, "--workflow", WORKFLOW, "--limit", "5", "--json", "status",
-          "-q", '[.[] | select(.status != "completed")] | length')
+# запуск, висящий дольше 30 мин, — зависший у GitHub, не ждём его
+busy = gh("run", "list", "-R", REPO, "--workflow", WORKFLOW, "--limit", "5", "--json", "status,createdAt",
+          "-q", '[.[] | select(.status != "completed" and (now - (.createdAt | fromdateiso8601)) < 1800)] | length')
 if busy != "0":
     print("Запуск уже идёт — ждём")
     raise SystemExit
