@@ -1,8 +1,8 @@
-"""Таймер: на каждом тике проверяет расписание и, если пора, запускает workflow в другом репозитории.
+"""Проверка расписания: если пора, запускает workflow в другом репозитории.
 
-Куда смотреть и что запускать — в секретах репозитория (TARGET_REPO, FEED_URL, TOKEN), в логах они скрыты.
-Время — SLOTS (по Москве). Если после очередного слота запуск уже был (по времени последней записи в FEED_URL),
-ничего не делаем; пропущенный слот догоняется на следующем тике.
+Куда смотреть и что запускать — в секретах (TARGET_REPO, FEED_URL, TOKEN), в логах они скрыты.
+Время — SLOTS (по Москве). Если после очередного слота запись уже вышла — ничего не делаем.
+Защита от лишних запусков и писем об ошибках: после сбоя ждём, в день не больше MAX_RUNS запусков.
 """
 import datetime as dt
 import json
@@ -11,49 +11,68 @@ import subprocess
 import urllib.request
 from zoneinfo import ZoneInfo
 
-REPO = os.environ["TARGET_REPO"]
-FEED = os.environ["FEED_URL"]
 WORKFLOW = "news.yml"
 MSK = ZoneInfo("Europe/Moscow")
-
+UTC = dt.timezone.utc
 # 10 раз в день, равномерно с 9:00 до 22:00 по Москве
 SLOTS = ["09:00", "10:25", "11:55", "13:20", "14:45", "16:15", "17:40", "19:05", "20:35", "22:00"]
-# особые дни: дата → свои слоты (пустой список — в этот день больше не запускать)
-SPECIAL = {"2026-11-19": [], "2026-11-20": ["00:44"] + SLOTS}   # 20.11 00:44 — доп. проверочный выпуск
+SPECIAL = {}            # особые дни: "2026-12-31": ["10:00", "15:00"]
+MAX_RUNS = 14           # запусков в день, вместе с неудачными
+AFTER_FAIL_H = (3, 12)  # пауза после первого сбоя подряд / после второго и дальше
 
 
-def gh(*args):
-    r = subprocess.run(["gh", *args], capture_output=True, text=True)
-    if r.returncode:
-        raise SystemExit(f"gh {args[0]} {args[1]}: ошибка: {r.stderr.strip()}")
-    return r.stdout.strip()
+def decide(now, published, runs):
+    """→ (сколько выпустить, почему). published — времена записей, runs — [(создан, статус, итог)], новые первыми."""
+    slots = [dt.datetime.combine(now.date(), dt.time(*map(int, t.split(":"))), MSK)
+             for t in SPECIAL.get(now.date().isoformat(), SLOTS)]
+    due = [t for t in slots if t <= now]
+    if not due:
+        return 0, "слотов сегодня ещё не было"
+    if published and max(published) >= due[-1]:
+        return 0, f"слот {due[-1]:%H:%M} уже отработан"
+    if any(st != "completed" and now - at < dt.timedelta(minutes=30) for at, st, _ in runs):
+        return 0, "запуск уже идёт"
+    if sum(at.astimezone(MSK).date() == now.date() for at, _, _ in runs) >= MAX_RUNS:
+        return 0, f"сегодня уже {MAX_RUNS} запусков, до завтра хватит"
+    fails = 0
+    done = [(at, res) for at, st, res in runs if st == "completed" and res != "cancelled"]
+    for _, res in done:
+        if res == "success":
+            break
+        fails += 1
+    if fails:
+        hours = AFTER_FAIL_H[min(fails, len(AFTER_FAIL_H)) - 1]
+        if now - done[0][0] < dt.timedelta(hours=hours):
+            return 0, f"сбоев подряд: {fails}, пауза {hours} ч"
+    today = sum(p.astimezone(MSK).date() == now.date() for p in published)
+    return max(1, min(2, len(due) - today)), f"слот {due[-1]:%H:%M}"
 
 
-# проверка доступа на каждом тике: если токен сломался — в логе сразу видно
-gh("run", "list", "-R", REPO, "--workflow", WORKFLOW, "--limit", "1")
-print("Доступ есть")
+def main():
+    repo, feed = os.environ["TARGET_REPO"], os.environ["FEED_URL"]
 
-now = dt.datetime.now(MSK)
-slots = [dt.datetime.combine(now.date(), dt.time(*map(int, t.split(":"))), MSK)
-         for t in SPECIAL.get(now.date().isoformat(), SLOTS)]
-due = [t for t in slots if t <= now]
-if not due:
-    print("Слотов пока не было — ждём")
-    raise SystemExit
+    def gh(*args):
+        r = subprocess.run(["gh", *args, "-R", repo], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f"gh {args[0]} {args[1]}: ошибка: {r.stderr.strip()}")
+        return r.stdout.strip()
 
-req = urllib.request.Request(f"{FEED}?t={int(now.timestamp())}", headers={"Cache-Control": "no-cache", "User-Agent": "Mozilla/5.0 (timer)"})
-items = json.load(urllib.request.urlopen(req, timeout=30))["items"]
-last = max(dt.datetime.fromisoformat(n["published"]) for n in items)
-if last >= due[-1]:
-    print(f"Слот {due[-1]:%H:%M} уже отработан ({last.astimezone(MSK):%H:%M}) — ждём следующий")
-    raise SystemExit
+    iso = lambda s: dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    now = dt.datetime.now(MSK)
+    runs = [(iso(r["createdAt"]), r["status"], r["conclusion"]) for r in json.loads(
+        gh("run", "list", "--workflow", WORKFLOW, "--limit", "40", "--json", "createdAt,status,conclusion"))]
+    req = urllib.request.Request(f"{feed}?t={int(now.timestamp())}",
+                                 headers={"Cache-Control": "no-cache", "User-Agent": "Mozilla/5.0 (timer)"})
+    published = [iso(n["published"]) for n in json.load(urllib.request.urlopen(req, timeout=30))["items"]]
+    count, why = decide(now, published, runs)
+    if not count:
+        print("Ждём:", why)
+    elif os.getenv("DRY") == "1":
+        print(f"Холостой режим: запустил бы {count} ({why})")
+    else:
+        gh("workflow", "run", WORKFLOW, "--ref", "main", "-f", f"count={count}")
+        print(f"Запущено: {count} ({why})")
 
-# запуск, висящий дольше 30 мин, — зависший у GitHub, не ждём его
-busy = gh("run", "list", "-R", REPO, "--workflow", WORKFLOW, "--limit", "5", "--json", "status,createdAt",
-          "-q", '[.[] | select(.status != "completed" and (now - (.createdAt | fromdateiso8601)) < 1800)] | length')
-if busy != "0":
-    print("Запуск уже идёт — ждём")
-    raise SystemExit
 
-gh("workflow", "run", WORKFLOW, "-R", REPO, "--ref", "main", "-f", "count=1")
-print(f"Слот {due[-1]:%H:%M}: запуск поставлен")
+if __name__ == "__main__":
+    main()

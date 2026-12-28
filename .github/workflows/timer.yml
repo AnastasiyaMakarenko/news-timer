@@ -1,62 +1,56 @@
 name: timer
 
-# Тикает каждые ~10 минут круглые сутки: каждый запуск в конце ставит следующий.
-# На каждом тике tick.py решает, пора ли запускать работу по расписанию.
-# cron — страховка: если цепочка оборвалась, перезапускает её.
+# Экономный таймер. Пауза между проверками — «wait timer» окружений GitHub (Settings → Environments):
+# пока идёт пауза, сервер НЕ занят и минуты не тратятся. Сама проверка — несколько секунд.
+#   day — 40 мин (днём), night — 560 мин (ночью), now — без паузы (ручной запуск), test — 1 мин.
+# cron — страховка: если цепочка оборвалась, запускает её снова.
 # Выключить: Actions -> timer -> ... -> Disable workflow.
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "17,47 5-19 * * *"
   workflow_dispatch:
+    inputs:
+      wait:
+        description: "пауза перед проверкой: now / day / night / test"
+        default: "now"
+      dry:
+        description: "1 — только показать решение, ничего не запускать"
+        default: "0"
 
 permissions:
   actions: write
   contents: read
 
 jobs:
-  tick:
+  watch:
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 3
     steps:
-      - name: Цепочка уже идёт? (только для запуска по cron)
-        id: chain
-        if: github.event_name == 'schedule'
+      - uses: actions/checkout@v4
+      - run: python3 chain.py watch
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          # тик, застрявший в очереди GitHub дольше 25 мин, считается мёртвым: отменяем, чтобы не блокировал цепочку
-          for id in $(gh run list -R "$GITHUB_REPOSITORY" --workflow timer.yml --limit 20 --json databaseId,status,createdAt \
-              -q ".[] | select(.status != \"completed\" and (now - (.createdAt | fromdateiso8601)) > 1500) | .databaseId"); do
-            [ "$id" != "$GITHUB_RUN_ID" ] && gh run cancel "$id" -R "$GITHUB_REPOSITORY" && echo "Отменён зависший тик $id" || true
-          done
-          n=$(gh run list -R "$GITHUB_REPOSITORY" --workflow timer.yml --event workflow_dispatch --limit 3 --json status,createdAt \
-            -q "[.[] | select((now - (.createdAt | fromdateiso8601)) < 1500)] | length")
-          [ "$n" != "0" ] && echo "skip=true" >> "$GITHUB_OUTPUT" || true
 
+  tick:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: ${{ inputs.wait }}
+    steps:
       - uses: actions/checkout@v4
-        if: steps.chain.outputs.skip != 'true'
-
       - name: Пора?
-        if: steps.chain.outputs.skip != 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.TOKEN }}
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           FEED_URL: ${{ secrets.FEED_URL }}
+          DRY: ${{ inputs.dry }}
         run: python3 tick.py
-
-      - name: Следующий тик через ~10 минут
-        if: always() && steps.chain.outputs.skip != 'true'
+      - name: Поставить следующую проверку
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          started=$(gh run view "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" --json createdAt -q .createdAt)
-          wait=$(( 600 - ( $(date +%s) - $(date -d "$started" +%s) ) ))
-          [ "$wait" -gt 0 ] && sleep "$wait"
-          others=$(gh run list -R "$GITHUB_REPOSITORY" --workflow timer.yml --json databaseId,status,createdAt \
-            -q "[.[] | select(.databaseId != $GITHUB_RUN_ID and .status != \"completed\" and (now - (.createdAt | fromdateiso8601)) < 1500)] | length")
-          if [ "$others" = "0" ]; then
-            gh workflow run timer.yml -R "$GITHUB_REPOSITORY" --ref main && echo "Следующий тик поставлен"
-          else
-            echo "Другой тик уже в очереди"
-          fi
+          DRY: ${{ inputs.dry }}
+          WAIT: ${{ inputs.wait }}
+        run: python3 chain.py next
